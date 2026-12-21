@@ -26,9 +26,11 @@ KNOWN LIMITATIONS (read before relying on this in production):
   - yfinance pre-market fields are unofficial/scraped from Yahoo and can be
     missing, stale, or rate-limited for some tickers. This is the main
     reliability risk in the whole pipeline.
-  - Scanning the full NASDAQ list (~4000+ tickers) against yfinance is slow
-    and can get you rate-limited. UNIVERSE_LIMIT below caps it for safety -
-    raise it once you've confirmed timing/rate-limit behavior.
+  - The FULL NASDAQ list is scanned. To stay fast and avoid rate limits, a
+    cheap bulk pre-filter (yf.download in chunks, 5-minute bars incl.
+    pre-market) finds gap candidates first; only those get the expensive
+    per-ticker get_info() + news calls. (Earlier versions cut the list to the
+    first 800 symbols alphabetically, so most of the market was never checked.)
   - News classification here is keyword-based (fast, free, no extra key).
     It will have false positives/negatives. See classify_news() to swap in
     an LLM-based classifier (e.g. Claude API) for higher precision later.
@@ -37,14 +39,17 @@ KNOWN LIMITATIONS (read before relying on this in production):
 import os
 import re
 import time
-import smtplib
 import logging
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from datetime import datetime, timezone
 
+from datetime import time as dtime
+
+import pandas as pd
 import requests
 import yfinance as yf
+
+# email sending lives in mailer.py (same folder)
+from mailer import send_email
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("premarket_scanner")
@@ -56,12 +61,18 @@ MIN_MARKET_CAP = 100_000_000      # $100M
 
 NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 
-# Safety cap on how many tickers to check per run (yfinance is not built for
-# scanning thousands of tickers quickly). Raise gradually once you've timed
-# a run and checked you're not getting rate-limited.
-UNIVERSE_LIMIT = 800
+# Bulk pre-filter: tickers per yf.download call, and pause between calls.
+BULK_CHUNK = 100
+BULK_SLEEP = 1.0
+# Pre-filter threshold is a bit looser than the final one, because 5-minute
+# bars and Yahoo's preMarketPrice can differ slightly. The exact gap is
+# re-checked per ticker with get_info().
+PREFILTER_FACTOR = 0.8
+# If more than this share of chunks fail, the data source is probably blocked -
+# say so in the email instead of reporting "no stocks found".
+MAX_CHUNK_FAIL_RATIO = 0.3
 
-# Pause after EVERY ticker request to stay under Yahoo's rate limit.
+# Pause after each per-ticker (get_info / news) request.
 PER_TICKER_SLEEP = 0.4
 
 # Total time budget for the scan loop. When exceeded, the scan stops and a
@@ -72,7 +83,11 @@ SCAN_TIME_BUDGET_SEC = 15 * 60
 # news title + summary). Expand these lists as you see misses.
 NEWS_CATEGORIES = {
     "FDA / רגולציה": [
-        r"\bfda\b", r"approv(al|ed|es)", r"clearance", r"regulatory",
+        # "approval" alone also catches shareholder/board approvals - require a
+        # regulator in the same phrase.
+        r"\bfda\b", r"\bema\b", r"510\(k\)", r"de novo",
+        r"(regulatory|marketing|fda|ema) (approval|clearance|authori[sz]ation)",
+        r"approv(al|ed|es) (by|from) (the )?(fda|ema|regulators?|health canada|pmda|nmpa)",
         r"breakthrough therapy designation", r"orphan drug designation",
         r"emergency use authorization", r"\beua\b", r"\bce mark\b",
     ],
@@ -83,9 +98,9 @@ NEWS_CATEGORIES = {
         r"purchase order",
     ],
     "פריצת דרך טכנולוגית": [
-        r"breakthrough", r"first-in-(the-)?world", r"unveils?",
-        r"patent (granted|issued)", r"proprietary technology",
-        r"next-generation",
+        # "unveils" / "next-generation" removed - they match almost any product PR.
+        r"breakthrough", r"first-in-(the-)?world", r"world'?s first",
+        r"patent (granted|issued)",
     ],
     "תוצאות מחקר מוצלחות": [
         r"positive (top-?line )?results", r"met (its |the )?primary endpoint",
@@ -95,29 +110,101 @@ NEWS_CATEGORIES = {
     ],
 }
 
-GMAIL_USER = os.environ.get("GMAIL_USER")
-GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD")
-MAIL_TO = os.environ.get("MAIL_TO")
-
-
 # --------------------------- UNIVERSE -----------------------------------
 
-def fetch_nasdaq_universe(limit=UNIVERSE_LIMIT):
-    """Pull the official NASDAQ-listed symbol directory (free, no key)."""
+def fetch_nasdaq_universe():
+    """Pull the official NASDAQ-listed symbol directory (free, no key).
+    Columns: Symbol|Security Name|Market Category|Test Issue|Financial Status|
+             Round Lot Size|ETF|NextShares
+    Keeps common symbols only: no test issues, no ETFs, normal financial status."""
     resp = requests.get(NASDAQ_LISTED_URL, timeout=20)
     resp.raise_for_status()
     lines = resp.text.splitlines()
+    header = lines[0].split("|")
+    col = {name: i for i, name in enumerate(header)}
+    i_test, i_etf, i_fin = col.get("Test Issue", 3), col.get("ETF", 6), col.get("Financial Status", 4)
+
     tickers = []
-    for line in lines[1:]:  # skip header
+    for line in lines[1:]:
         parts = line.split("|")
-        if len(parts) < 2:
+        if len(parts) <= max(i_test, i_etf, i_fin):
+            continue  # also skips the "File Creation Time" footer line
+        symbol = parts[0]
+        if not re.match(r"^[A-Z]{1,5}$", symbol):
             continue
-        symbol, name = parts[0], parts[1]
-        if not symbol or not re.match(r"^[A-Z]{1,5}$", symbol):
+        if parts[i_test] != "N" or parts[i_etf] != "N":
+            continue
+        # N = normal; D/E/H/... = deficient / delinquent / bankrupt etc.
+        if parts[i_fin] not in ("N", ""):
             continue
         tickers.append(symbol)
-    log.info(f"NASDAQ universe: {len(tickers)} symbols (using first {limit})")
-    return tickers[:limit]
+    log.info(f"NASDAQ universe: {len(tickers)} common-stock symbols (full list, no cut)")
+    if len(tickers) < 1500:
+        raise RuntimeError(f"NASDAQ universe suspiciously small ({len(tickers)}) - aborting")
+    return tickers
+
+
+# ------------------------- BULK PRE-FILTER ---------------------------------
+
+def _gap_from_bars(close: pd.Series):
+    """From 5-minute bars (with pre/post market, New York time) return
+    (prev_regular_close, latest_price, gap_pct) or None."""
+    s = close.dropna()
+    if s.empty:
+        return None
+    idx = s.index
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    idx = idx.tz_convert("America/New_York")
+    s = pd.Series(s.values, index=idx)
+
+    today = s.index[-1].date()
+    today_bars = s[s.index.date == today]
+    prev = s[s.index.date < today]
+    if today_bars.empty or prev.empty:
+        return None
+    t = prev.index.time
+    prev_regular = prev[(t >= dtime(9, 30)) & (t < dtime(16, 0))]
+    if prev_regular.empty:
+        return None
+    prev_close = float(prev_regular.iloc[-1])
+    last = float(today_bars.iloc[-1])
+    if prev_close <= 0:
+        return None
+    return prev_close, last, (last - prev_close) / prev_close * 100
+
+
+def bulk_gap_prefilter(universe, min_gap_pct):
+    """Download 5-minute bars (incl. pre-market) for the whole universe in
+    chunks and return (candidate_tickers, chunks_failed, chunks_total)."""
+    candidates = []
+    chunks = [universe[i:i + BULK_CHUNK] for i in range(0, len(universe), BULK_CHUNK)]
+    failed = 0
+    for n, chunk in enumerate(chunks, 1):
+        try:
+            df = yf.download(chunk, period="5d", interval="5m", prepost=True,
+                             group_by="ticker", progress=False, threads=True,
+                             auto_adjust=False)
+        except Exception as e:
+            log.warning(f"chunk {n}/{len(chunks)} failed: {e}")
+            failed += 1
+            time.sleep(BULK_SLEEP * 3)
+            continue
+        if df is None or df.empty:
+            failed += 1
+            continue
+        for tk in chunk:
+            try:
+                close = df[tk]["Close"] if isinstance(df.columns, pd.MultiIndex) else df["Close"]
+            except KeyError:
+                continue
+            res = _gap_from_bars(close)
+            if res and res[2] >= min_gap_pct:
+                candidates.append(tk)
+        if n % 5 == 0:
+            log.info(f"...pre-filter {n}/{len(chunks)} chunks, {len(candidates)} gap candidates so far")
+        time.sleep(BULK_SLEEP)
+    return candidates, failed, len(chunks)
 
 
 # ------------------------------ SCAN -------------------------------------
@@ -190,16 +277,21 @@ def get_matching_news(ticker, max_items=10):
 def scan(max_seconds=SCAN_TIME_BUDGET_SEC):
     """Returns (candidates, checked_count, total_count)."""
     universe = fetch_nasdaq_universe()
-    candidates = []
     start = time.time()
-    checked = 0
+    gap_list, chunks_failed, chunks_total = bulk_gap_prefilter(
+        universe, GAP_THRESHOLD_PCT * PREFILTER_FACTOR)
+    log.info(f"Pre-filter done in {time.time() - start:.0f}s: {len(gap_list)} candidates "
+             f"({chunks_failed}/{chunks_total} chunks failed)")
+    if chunks_total and chunks_failed / chunks_total > MAX_CHUNK_FAIL_RATIO:
+        raise RuntimeError(f"{chunks_failed}/{chunks_total} data chunks failed - "
+                           "Yahoo is probably blocking; results would be misleading")
 
-    for i, ticker in enumerate(universe):
+    candidates = []
+    checked = 0
+    for i, ticker in enumerate(gap_list):
         if time.time() - start > max_seconds:
-            log.warning(f"Time budget hit at {i}/{len(universe)} - sending partial report")
+            log.warning(f"Time budget hit at {i}/{len(gap_list)} - sending partial report")
             break
-        if i and i % 100 == 0:
-            log.info(f"...checked {i}/{len(universe)} ({time.time() - start:.0f}s)")
 
         snap = get_premarket_snapshot(ticker)
         checked = i + 1
@@ -221,18 +313,22 @@ def scan(max_seconds=SCAN_TIME_BUDGET_SEC):
         log.info(f"MATCH: {ticker} gap={snap['gap_pct']:.1f}% cap=${snap['market_cap']/1e6:.0f}M "
                   f"categories={[c for m in news_matches for c in m['categories']]}")
 
-    return candidates, checked, len(universe)
+    # coverage: the whole universe went through the pre-filter; "checked" here
+    # counts how many gap candidates got the detailed check.
+    return candidates, checked, len(gap_list), len(universe)
 
 
 # ------------------------------ EMAIL -------------------------------------
 
-def build_html_report(candidates, checked=None, total=None):
+def build_html_report(candidates, checked=None, total=None, universe_size=None):
     now_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
 
     coverage = ""
     if checked is not None and total and checked < total:
-        coverage = (f"<p style='color:#b45309;'><b>דוח חלקי:</b> נבדקו {checked} מתוך {total} "
-                    f"מניות (הסריקה נעצרה בגלל מגבלת זמן).</p>")
+        coverage = (f"<p style='color:#b45309;'><b>דוח חלקי:</b> נבדקו לעומק {checked} מתוך {total} "
+                    f"מועמדות (הסריקה נעצרה בגלל מגבלת זמן).</p>")
+    if universe_size:
+        coverage += f"<p style='color:#555;'>נסרקו {universe_size} מניות נאסד\"ק (כל הרשימה).</p>"
 
     if not candidates:
         rows = "<p>לא נמצאו מניות שעומדות בקריטריונים הבוקר.</p>"
@@ -271,31 +367,21 @@ def build_html_report(candidates, checked=None, total=None):
     """
 
 
-def send_email(html_body, subject="סריקת קפיצות טרום-מסחר - NASDAQ"):
-    if not (GMAIL_USER and GMAIL_APP_PASSWORD and MAIL_TO):
-        log.warning("Missing GMAIL_USER / GMAIL_APP_PASSWORD / MAIL_TO — printing report instead of emailing.")
-        print(html_body)
-        return
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = GMAIL_USER
-    msg["To"] = MAIL_TO
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
-
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
-        server.starttls()
-        server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_USER, MAIL_TO.split(","), msg.as_string())
-
-    log.info("Email sent.")
-
-
 # ------------------------------ MAIN ---------------------------------------
 
 if __name__ == "__main__":
     log.info("Starting pre-market gap + news scan...")
-    results, checked, total = scan()
-    html = build_html_report(results, checked, total)
+    try:
+        results, checked, total, universe_size = scan()
+    except Exception as e:
+        # A broken run must not look like "no stocks found"
+        log.error(f"Scan failed: {e}")
+        send_email(f"""<html dir="rtl" lang="he"><body style="font-family: Arial, sans-serif;">
+            <h2>⚠️ סריקת הקפיצות נכשלה</h2><p>{e}</p>
+            <p>הדוח לא הופק הבוקר. ייתכן שמקור הנתונים חסם את הריצה.</p></body></html>""",
+                   subject="⚠️ סריקת קפיצות טרום-מסחר נכשלה")
+        raise SystemExit(1)
+    html = build_html_report(results, checked, total, universe_size)
     send_email(html)
-    log.info(f"Done. {len(results)} candidate(s) found ({checked}/{total} checked).")
+    log.info(f"Done. {len(results)} candidate(s) found ({checked}/{total} gap candidates checked, "
+             f"universe {universe_size}).")
